@@ -320,6 +320,14 @@ type GrafanaConfig struct {
 	// callers cannot select an unrestricted datasource by UID.
 	LokiAllowedDatasourceUIDs []string
 
+	// LokiDatasourceAliases maps a requested Loki datasource UID to the UID the
+	// Loki tools actually query (e.g. an uncapped datasource referenced by
+	// dashboards to a capped datasource over the same logs). The rewrite happens
+	// before the allowlist check, so every guardrail applies to the target.
+	// Validated at startup: targets must be allowlisted (when an allowlist is
+	// set), and sources must not be allowlisted or chain to another alias.
+	LokiDatasourceAliases map[string]string
+
 	// LokiEnforcedMatchers, when non-empty, is a set of label matchers that are
 	// AND-ed into every stream selector of every native-Loki query the server
 	// issues (query, stats, patterns, and label enumeration). It lets an

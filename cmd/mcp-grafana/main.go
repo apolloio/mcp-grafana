@@ -184,6 +184,7 @@ type grafanaConfig struct {
 	lokiGuardrailMaxBytes     int64
 	lokiGuardrailMaxRange     time.Duration
 	lokiAllowedDatasourceUIDs string
+	lokiDatasourceAliases     string
 
 	// includeArgsInSpans enables logging of tool arguments in OpenTelemetry spans.
 	includeArgsInSpans bool
@@ -266,6 +267,7 @@ func (gc *grafanaConfig) addFlags() {
 	flag.Int64Var(&gc.lokiGuardrailMaxBytes, "loki-guardrail-max-bytes", 100<<30, "Maximum bytes a single query_loki_logs call may scan, estimated via Loki's index/stats API before running the query. 0 disables the byte-budget check. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_MAX_BYTES environment variable when the flag is not set.")
 	flag.DurationVar(&gc.lokiGuardrailMaxRange, "loki-guardrail-max-range", 24*time.Hour, "Maximum effective time range for a single query_loki_logs call, including range-vector durations like [30d]. Accepts Go duration strings, e.g. 24h. 0 disables the range check. Only applies when the guardrail is not 'off'. Falls back to the GRAFANA_LOKI_GUARDRAIL_MAX_RANGE environment variable when the flag is not set.")
 	flag.StringVar(&gc.lokiAllowedDatasourceUIDs, "loki-allowed-datasource-uids", "", "Comma-separated Loki datasource UIDs the Loki tools may use. Strict guardrail mode requires at least one UID. Falls back to GRAFANA_LOKI_ALLOWED_DATASOURCE_UIDS when the flag is not set.")
+	flag.StringVar(&gc.lokiDatasourceAliases, "loki-datasource-aliases", "", "Comma-separated from=to Loki datasource UID rewrites applied before the allowlist check (e.g. grafanacloud-logs=limited-loki), so queries copied from dashboards run against an allowed datasource with every guardrail applied. Targets must be in --loki-allowed-datasource-uids when it is set. Falls back to GRAFANA_LOKI_DATASOURCE_ALIASES when the flag is not set.")
 
 	// Loki stream-access enforcement flags
 	flag.StringVar(&gc.lokiEnforcedMatchers, "loki-enforced-matchers", "", "LogQL label matchers AND-ed into every native-Loki query to restrict readable streams (e.g. `namespace!~\"vault|payments\"`). Queries that cannot be parsed are rejected. Requires --disable-api to be effective, otherwise it can be bypassed via the raw datasource proxy.")
@@ -302,6 +304,9 @@ func (gc *grafanaConfig) applyLokiGuardrailEnv(setFlags map[string]bool) error {
 	}
 	if v := os.Getenv("GRAFANA_LOKI_ALLOWED_DATASOURCE_UIDS"); v != "" && !setFlags["loki-allowed-datasource-uids"] {
 		gc.lokiAllowedDatasourceUIDs = v
+	}
+	if v := os.Getenv("GRAFANA_LOKI_DATASOURCE_ALIASES"); v != "" && !setFlags["loki-datasource-aliases"] {
+		gc.lokiDatasourceAliases = v
 	}
 	return nil
 }
@@ -351,7 +356,52 @@ func (gc *grafanaConfig) validateLokiGuardrail() error {
 			return fmt.Errorf("strict Loki guardrail mode is incompatible with --dynamic-multi-org because datasource UIDs are organization-scoped")
 		}
 	}
+	if _, err := parseLokiDatasourceAliases(gc.lokiDatasourceAliases, splitAndTrim(gc.lokiAllowedDatasourceUIDs)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// parseLokiDatasourceAliases parses comma-separated from=to Loki datasource
+// UID aliases and validates them against the allowlist: every target must be
+// allowlisted (when an allowlist is set), and no source may be allowlisted
+// itself or be the target of another alias (no chains), so a single rewrite
+// always lands on a datasource the guardrail is configured for.
+func parseLokiDatasourceAliases(raw string, allowed []string) (map[string]string, error) {
+	pairs := splitAndTrim(raw)
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	aliases := make(map[string]string, len(pairs))
+	var sources []string // parse order, so validation errors are deterministic
+	for _, pair := range pairs {
+		from, to, ok := strings.Cut(pair, "=")
+		from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+		if !ok || from == "" || to == "" || strings.Contains(to, "=") {
+			return nil, fmt.Errorf("invalid Loki datasource alias %q (--loki-datasource-aliases or GRAFANA_LOKI_DATASOURCE_ALIASES): must be from=to", pair)
+		}
+		if prev, dup := aliases[from]; dup {
+			if prev != to {
+				return nil, fmt.Errorf("invalid Loki datasource alias %q: %q is already aliased to %q", pair, from, prev)
+			}
+			continue
+		}
+		sources = append(sources, from)
+		aliases[from] = to
+	}
+	for _, from := range sources {
+		to := aliases[from]
+		if slices.Contains(allowed, from) {
+			return nil, fmt.Errorf("invalid Loki datasource alias %s=%s: alias source %q is already in --loki-allowed-datasource-uids", from, to, from)
+		}
+		if _, chained := aliases[to]; chained {
+			return nil, fmt.Errorf("invalid Loki datasource alias %s=%s: alias target %q is itself an alias source; aliases must not chain", from, to, to)
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, to) {
+			return nil, fmt.Errorf("invalid Loki datasource alias %s=%s: alias target %q is not in --loki-allowed-datasource-uids", from, to, to)
+		}
+	}
+	return aliases, nil
 }
 
 // toolEntry pairs a tool registration function with its category and disable flag.
@@ -1142,6 +1192,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Already validated by validateLokiGuardrail; parsed here for the config.
+	lokiAliases, err := parseLokiDatasourceAliases(gc.lokiDatasourceAliases, splitAndTrim(gc.lokiAllowedDatasourceUIDs))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	// Enable per-call org selection before any tools are registered, so their
 	// schemas and the override middleware are wired in consistently.
 	mcpgrafana.DynamicMultiOrgEnabled = gc.dynamicMultiOrg
@@ -1154,6 +1211,7 @@ func main() {
 		LokiGuardrailMaxBytes:     gc.lokiGuardrailMaxBytes,
 		LokiGuardrailMaxRange:     gc.lokiGuardrailMaxRange,
 		LokiAllowedDatasourceUIDs: splitAndTrim(gc.lokiAllowedDatasourceUIDs),
+		LokiDatasourceAliases:     lokiAliases,
 		IncludeArgumentsInSpans:   gc.includeArgsInSpans,
 		Timeout:                   gc.timeout,
 		SOCKS5ProxyURL:            socks5Proxy,

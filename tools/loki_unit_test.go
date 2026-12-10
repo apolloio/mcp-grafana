@@ -251,7 +251,7 @@ func TestLokiDatasourceAllowlistRejectsUnknownUID(t *testing.T) {
 	})
 	_, err := lokiBackendForDatasource(ctx, "unrestricted-loki")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not in the configured datasource allowlist")
+	assert.Contains(t, err.Error(), `loki datasource "unrestricted-loki" is not allowed; use one of: limited-loki`)
 }
 
 func TestStrictLokiGuardrailRequiresDatasourceAllowlistAtRuntime(t *testing.T) {

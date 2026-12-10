@@ -505,6 +505,7 @@ func TestApplyLokiGuardrailEnv(t *testing.T) {
 		wantMaxBytes       int64
 		wantMaxRange       time.Duration
 		wantDatasourceUIDs string
+		wantAliases        string
 		wantErrSubstr      string
 	}{
 		{
@@ -514,11 +515,13 @@ func TestApplyLokiGuardrailEnv(t *testing.T) {
 				"GRAFANA_LOKI_GUARDRAIL_MAX_BYTES":     "1073741824",
 				"GRAFANA_LOKI_GUARDRAIL_MAX_RANGE":     "6h",
 				"GRAFANA_LOKI_ALLOWED_DATASOURCE_UIDS": "limited-a,limited-b",
+				"GRAFANA_LOKI_DATASOURCE_ALIASES":      "uncapped=limited-a",
 			},
 			wantMode:           "enforce",
 			wantMaxBytes:       1 << 30,
 			wantMaxRange:       6 * time.Hour,
 			wantDatasourceUIDs: "limited-a,limited-b",
+			wantAliases:        "uncapped=limited-a",
 		},
 		{
 			name: "flag-set wins over env",
@@ -526,12 +529,14 @@ func TestApplyLokiGuardrailEnv(t *testing.T) {
 				"GRAFANA_LOKI_GUARDRAIL_MODE":      "enforce",
 				"GRAFANA_LOKI_GUARDRAIL_MAX_BYTES": "1073741824",
 				"GRAFANA_LOKI_GUARDRAIL_MAX_RANGE": "6h",
+				"GRAFANA_LOKI_DATASOURCE_ALIASES":  "uncapped=limited-a",
 			},
 			setFlags: map[string]bool{
 				"loki-guardrail-mode":          true,
 				"loki-guardrail-max-bytes":     true,
 				"loki-guardrail-max-range":     true,
 				"loki-allowed-datasource-uids": true,
+				"loki-datasource-aliases":      true,
 			},
 			// Values stay at the flag defaults: an explicit
 			// --loki-guardrail-mode=off must not be overridden by env even
@@ -575,6 +580,7 @@ func TestApplyLokiGuardrailEnv(t *testing.T) {
 		"GRAFANA_LOKI_GUARDRAIL_MAX_BYTES",
 		"GRAFANA_LOKI_GUARDRAIL_MAX_RANGE",
 		"GRAFANA_LOKI_ALLOWED_DATASOURCE_UIDS",
+		"GRAFANA_LOKI_DATASOURCE_ALIASES",
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -593,6 +599,7 @@ func TestApplyLokiGuardrailEnv(t *testing.T) {
 			assert.Equal(t, tc.wantMaxBytes, gc.lokiGuardrailMaxBytes)
 			assert.Equal(t, tc.wantMaxRange, gc.lokiGuardrailMaxRange)
 			assert.Equal(t, tc.wantDatasourceUIDs, gc.lokiAllowedDatasourceUIDs)
+			assert.Equal(t, tc.wantAliases, gc.lokiDatasourceAliases)
 		})
 	}
 }
@@ -616,6 +623,9 @@ func TestValidateLokiGuardrail(t *testing.T) {
 		{name: "unknown mode rejected", gc: grafanaConfig{lokiGuardrailMode: "Enforce"}, wantErrSubstr: "invalid Loki guardrail mode"},
 		{name: "negative max bytes rejected", gc: grafanaConfig{lokiGuardrailMode: "enforce", lokiGuardrailMaxBytes: -1}, wantErrSubstr: "GRAFANA_LOKI_GUARDRAIL_MAX_BYTES"},
 		{name: "negative max range rejected", gc: grafanaConfig{lokiGuardrailMode: "enforce", lokiGuardrailMaxRange: -time.Hour}, wantErrSubstr: "GRAFANA_LOKI_GUARDRAIL_MAX_RANGE"},
+		{name: "strict with valid alias is valid", gc: grafanaConfig{lokiGuardrailMode: "strict", lokiGuardrailMaxBytes: 4 << 30, lokiGuardrailMaxRange: time.Hour, lokiAllowedDatasourceUIDs: "limited", lokiDatasourceAliases: "uncapped=limited"}},
+		{name: "strict rejects alias to non-allowlisted target", gc: grafanaConfig{lokiGuardrailMode: "strict", lokiGuardrailMaxBytes: 4 << 30, lokiGuardrailMaxRange: time.Hour, lokiAllowedDatasourceUIDs: "limited", lokiDatasourceAliases: "uncapped=other"}, wantErrSubstr: "not in --loki-allowed-datasource-uids"},
+		{name: "malformed alias rejected", gc: grafanaConfig{lokiGuardrailMode: "off", lokiDatasourceAliases: "uncapped"}, wantErrSubstr: "GRAFANA_LOKI_DATASOURCE_ALIASES"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -661,6 +671,44 @@ func TestValidateStrictLokiIsolation(t *testing.T) {
 	unsafe.enabledTools += ",api"
 	assert.NoError(t, validateStrictLokiIsolation(mcpgrafana.LokiGuardrailEnforce, unsafe), "existing modes retain their current compatibility behavior")
 
+}
+
+func TestParseLokiDatasourceAliases(t *testing.T) {
+	tests := []struct {
+		name          string
+		raw           string
+		allowed       []string
+		want          map[string]string
+		wantErrSubstr string
+	}{
+		{name: "empty disables aliasing", raw: "", want: nil},
+		{name: "only separators disables aliasing", raw: " , ,", want: nil},
+		{name: "single alias to allowlisted target", raw: "grafanacloud-logs=limited", allowed: []string{"limited"}, want: map[string]string{"grafanacloud-logs": "limited"}},
+		{name: "whitespace trimmed", raw: " a = limited , b=limited ", allowed: []string{"limited"}, want: map[string]string{"a": "limited", "b": "limited"}},
+		{name: "no allowlist accepts any target", raw: "a=b", want: map[string]string{"a": "b"}},
+		{name: "repeated identical alias accepted", raw: "a=limited,a=limited", allowed: []string{"limited"}, want: map[string]string{"a": "limited"}},
+		{name: "missing separator", raw: "a", wantErrSubstr: `invalid Loki datasource alias "a"`},
+		{name: "empty source", raw: "=limited", wantErrSubstr: "must be from=to"},
+		{name: "empty target", raw: "a=", wantErrSubstr: "must be from=to"},
+		{name: "extra separator", raw: "a=b=c", wantErrSubstr: "must be from=to"},
+		{name: "conflicting duplicate source", raw: "a=limited,a=other", allowed: []string{"limited", "other"}, wantErrSubstr: `"a" is already aliased to "limited"`},
+		{name: "target not allowlisted", raw: "a=other", allowed: []string{"limited"}, wantErrSubstr: `alias target "other" is not in --loki-allowed-datasource-uids`},
+		{name: "source already allowlisted", raw: "limited=other", allowed: []string{"limited", "other"}, wantErrSubstr: `alias source "limited" is already in --loki-allowed-datasource-uids`},
+		{name: "chained aliases", raw: "a=b,b=limited", allowed: []string{"limited"}, wantErrSubstr: `alias target "b" is itself an alias source`},
+		{name: "self alias", raw: "a=a", wantErrSubstr: "aliases must not chain"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseLokiDatasourceAliases(tc.raw, tc.allowed)
+			if tc.wantErrSubstr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrSubstr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestSplitAndTrim(t *testing.T) {

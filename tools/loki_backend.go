@@ -2,8 +2,11 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/grafana/grafana-openapi-client-go/models"
@@ -70,14 +73,22 @@ type lokiQueryResult struct {
 // plugin. The looked-up DataSource is forwarded to the constructors so
 // they don't have to re-fetch it (mirroring backendForDatasource in
 // prom_backend.go).
+//
+// A UID listed in GrafanaConfig.LokiDatasourceAliases is rewritten to its
+// target before the allowlist check, so the backend (and therefore every
+// guardrail evaluated against it) is built for the target datasource.
 func lokiBackendForDatasource(ctx context.Context, uid string) (lokiBackend, error) {
 	config := mcpgrafana.GrafanaConfigFromContext(ctx)
+	if target, ok := config.LokiDatasourceAliases[uid]; ok {
+		config.LoggerOrDefault().DebugContext(ctx, "rewriting aliased loki datasource", "from", uid, "to", target)
+		uid = target
+	}
 	allowed := config.LokiAllowedDatasourceUIDs
 	if config.LokiGuardrailMode == mcpgrafana.LokiGuardrailStrict && len(allowed) == 0 {
 		return nil, fmt.Errorf("strict Loki guardrail mode requires a datasource allowlist")
 	}
 	if len(allowed) > 0 && !slices.Contains(allowed, uid) {
-		return nil, fmt.Errorf("loki datasource %q is not in the configured datasource allowlist", uid)
+		return nil, lokiDatasourceNotAllowedError(uid, allowed, config.LokiDatasourceAliases)
 	}
 
 	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: uid})
@@ -98,6 +109,20 @@ func lokiBackendForDatasource(ctx context.Context, uid string) (lokiBackend, err
 	default:
 		return newLokiNativeBackend(ctx, uid, ds)
 	}
+}
+
+// lokiDatasourceNotAllowedError tells the caller which datasource UIDs (and
+// aliases) it may use instead, so an agent can retry without guessing.
+func lokiDatasourceNotAllowedError(uid string, allowed []string, aliases map[string]string) error {
+	msg := fmt.Sprintf("loki datasource %q is not allowed; use one of: %s", uid, strings.Join(allowed, ", "))
+	if len(aliases) > 0 {
+		pairs := make([]string, 0, len(aliases))
+		for _, from := range slices.Sorted(maps.Keys(aliases)) {
+			pairs = append(pairs, from+"→"+aliases[from])
+		}
+		msg += fmt.Sprintf(" (aliases: %s)", strings.Join(pairs, ", "))
+	}
+	return errors.New(msg)
 }
 
 // lokiNativeBackend wraps the existing Loki HTTP client to satisfy lokiBackend.
